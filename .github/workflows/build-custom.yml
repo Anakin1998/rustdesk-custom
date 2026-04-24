@@ -1,0 +1,100 @@
+name: Build Custom RustDesk Windows x64
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:  # กด Run manually ได้
+
+env:
+  DEFAULT_RENDEZVOUS_SERVER: "rustdesk.your-domain.com"
+  DEFAULT_RS_PUB_KEY: "REPLACE_WITH_YOUR_KEY"
+  FLUTTER_VERSION: "3.24.5"
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+
+      - name: Enable Flutter Windows
+        run: |
+          flutter config --enable-windows-desktop
+          flutter doctor -v
+
+      - name: Install LLVM
+        run: |
+          choco install -y llvm --version=15.0.2
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Setup vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg $env:USERPROFILE\vcpkg
+          & $env:USERPROFILE\vcpkg\bootstrap-vcpkg.bat
+          echo "VCPKG_ROOT=$env:USERPROFILE\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append
+          & $env:USERPROFILE\vcpkg\vcpkg.exe install `
+            libvpx:x64-windows-static `
+            libyuv:x64-windows-static `
+            opus:x64-windows-static `
+            aom:x64-windows-static
+
+      - name: Patch config.rs with custom server & key
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+        run: |
+          # ใช้ Secret ถ้ามี ถ้าไม่มีใช้ default
+          $server = if ($env:RENDEZVOUS_SERVER) { $env:RENDEZVOUS_SERVER } else { $env:DEFAULT_RENDEZVOUS_SERVER }
+          $key    = if ($env:RS_PUB_KEY)         { $env:RS_PUB_KEY }         else { $env:DEFAULT_RS_PUB_KEY }
+
+          $configPath = "libs\hbb_common\src\config.rs"
+          $content = Get-Content $configPath -Raw
+
+          # แทนที่ RENDEZVOUS_SERVERS
+          $content = $content -replace '(?s)(pub const RENDEZVOUS_SERVERS[^=]*=\s*&\[)[^\]]*(\])', "`$1`n    `"$server`",`n`$2"
+
+          # แทนที่ RS_PUB_KEY (ถ้ามี static ref)
+          $content = $content -replace '(RS_PUB_KEY[^"]*")[^"]*(")', "`$1$key`$2"
+
+          Set-Content $configPath $content -Encoding UTF8
+          Write-Host "✅ Patched config.rs with server=$server"
+
+      - name: Download Sciter DLL
+        run: |
+          New-Item -ItemType Directory -Force -Path target\release | Out-Null
+          Invoke-WebRequest -UseBasicParsing `
+            -Uri "https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.win/x64/sciter.dll" `
+            -OutFile "target\release\sciter.dll"
+
+      - name: Build (Sciter)
+        run: |
+          cargo build --release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-custom-windows-x64
+          path: |
+            target\release\rustdesk.exe
+            target\release\sciter.dll
+          retention-days: 7
